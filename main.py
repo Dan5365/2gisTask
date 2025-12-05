@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 
-from routers import places, analyze, generate, stats
+from routers import places
 from fastapi.middleware.cors import CORSMiddleware
 app = FastAPI(title="MyTravel API")
 
@@ -16,10 +16,7 @@ async def say_hello(name: str):
     return {"message": f"Hello {name}"}
 
 app.include_router(places.router)
-app.include_router(analyze.router)
-app.include_router(generate.router)
 
-app.include_router(stats.router)
 
 app.add_middleware(
     CORSMiddleware,

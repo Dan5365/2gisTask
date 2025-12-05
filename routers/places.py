@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 load_dotenv()
 router = APIRouter(prefix="/api/places", tags=["Places"])
 
-API_KEY = os.getenv("DGIS_API_KEY", "401b0774-dbe8-4f70-91c9-697adac3e650")
+API_KEY = os.getenv("2GIS_API_KEY", "e4aaa3f3-b746-4fb9-9cdf-80cf98e1435f")
 
 DATA_DIR = "data/raw"
 META_DIR = "data/meta"
@@ -102,7 +102,7 @@ def get_region_id(city: str):
 
 
 @router.get("/")
-def get_places(query: str = "Магазин", city: str = "Астана"):
+def get_places(query: str = "Магазин", city: str = "Астана", max_results: int = 50):
     """Поиск компаний/мест в 2GIS по названию и городу (с автоматическим region_id)"""
 
     region_id = get_region_id(city)
@@ -112,26 +112,56 @@ def get_places(query: str = "Магазин", city: str = "Астана"):
     print(f"🌍 Найден регион '{city}' → ID: {region_id}")
 
     url = "https://catalog.api.2gis.com/3.0/items"
-    params = {
-        "q": query,
-        "region_id": region_id,
-        "key": API_KEY,
-        "page_size": 50,
-        "locale": "ru_KZ",
-        "fields": "items.contact_groups,items.address_name,items.rubrics,items.point,items.schedule"
-    }
 
-    resp = requests.get(url, params=params).json()
+    all_items = []
+    seen_ids = set()  # Для отслеживания дубликатов
+    max_page = 5  # Максимум 5 страниц
 
-    if resp.get("meta", {}).get("code") != 200:
-        return {"error": "Ошибка при обращении к Places API", "details": resp.get("meta")}
+    for page in range(1, max_page + 1):
+        params = {
+            "q": query,
+            "region_id": region_id,
+            "key": API_KEY,
+            "page": page,
+            "page_size": 10,
+            "locale": "ru_KZ",
+            "sort": "relevance",  # или "distance" если есть координаты
+            "fields": "items.contact_groups,items.address_name,items.rubrics,items.point,items.schedule,items.id"
+        }
 
-    items = resp.get("result", {}).get("items", [])
-    if not items:
+        print(f"📄 Загрузка страницы {page}/5...")
+        resp = requests.get(url, params=params).json()
+
+        if resp.get("meta", {}).get("code") != 200:
+            return {"error": "Ошибка при обращении к Places API", "details": resp.get("meta")}
+
+        items = resp.get("result", {}).get("items", [])
+        if not items:
+            print(f"⚠️ Больше нет результатов на странице {page}")
+            break
+
+        # Фильтрация дубликатов
+        new_items = []
+        for item in items:
+            item_id = item.get("id")
+            if item_id and item_id not in seen_ids:
+                seen_ids.add(item_id)
+                new_items.append(item)
+
+        if not new_items:
+            print(f"⚠️ Все результаты на странице {page} уже были получены (циклическая пагинация)")
+            break
+
+        all_items.extend(new_items)
+        print(f"   Уникальных: {len(new_items)}, Всего: {len(all_items)}")
+
+    if not all_items:
         return {"status": "no_results", "query": query, "city": city}
 
+    print(f"📊 Всего получено уникальных записей: {len(all_items)}")
+
     results = []
-    for item in items:
+    for item in all_items:
         if item.get("type") not in ["branch", "firm"]:
             continue
         coords, lat, lon = extract_coords(item.get("point"))
@@ -173,7 +203,7 @@ def get_places(query: str = "Магазин", city: str = "Астана"):
     # --- filter sample for current request ---
     filtered_sample = combined[
         (combined["query"] == query) & (combined["city"] == city)
-    ].tail(3)
+        ].tail(3)
 
     print(f"✅ {len(new_df)} новых объектов ({city})")
 
@@ -184,6 +214,80 @@ def get_places(query: str = "Магазин", city: str = "Астана"):
         "region_id": region_id,
         "count_new": len(new_df),
         "total_saved": len(combined),
+        "unique_fetched": len(all_items),
         "file": FILE_PATH,
         "sample": filtered_sample.to_dict(orient="records")
+    }
+
+
+@router.get("/bulk")
+def get_places_bulk(city: str = "Астана"):
+    """Массовый сбор ресторанов через разные поисковые запросы"""
+
+    # Более специфичные запросы для избежания дубликатов
+    queries = [
+        # Основные категории
+        "Ресторан",
+        "Кафе",
+        "Бар",
+        "Паб",
+
+        # Кухни
+        "Итальянский ресторан",
+        "Японский ресторан",
+        "Китайский ресторан",
+        "Корейский ресторан",
+        "Европейская кухня",
+        "Восточная кухня",
+        "Казахская кухня",
+
+        # Типы заведений
+        "Фастфуд",
+        "Пиццерия",
+        "Суши бар",
+        "Бургерная",
+        "Стейк-хаус",
+        "Кофейня",
+        "Столовая",
+        "Закусочная",
+
+        # Формат
+        "Ночной клуб",
+        "Караоке",
+        "Банкетный зал",
+        "Доставка еды",
+    ]
+
+    total_collected = 0
+    all_results = []
+
+    for query in queries:
+        print(f"\n🔍 Поиск: {query}")
+        result = get_places(query=query, city=city, max_results=50)
+
+        if result.get("status") == "success":
+            count = result.get("count_new", 0)
+            total_collected += count
+            all_results.append({
+                "query": query,
+                "count": count
+            })
+            print(f"✅ Добавлено: {count} из '{query}'")
+
+    # Финальная дедупликация
+    if os.path.exists(FILE_PATH):
+        df = pd.read_csv(FILE_PATH)
+        df = df.drop_duplicates(subset=["name", "address"])
+        df.to_csv(FILE_PATH, index=False, encoding="utf-8")
+        final_count = len(df[df["city"].str.lower() == city.lower()])
+    else:
+        final_count = 0
+
+    return {
+        "status": "success",
+        "total_collected": total_collected,
+        "final_unique": final_count,
+        "queries_used": len(queries),
+        "city": city,
+        "details": all_results
     }
